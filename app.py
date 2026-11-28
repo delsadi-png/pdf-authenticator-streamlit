@@ -281,7 +281,7 @@ with tab2:
     step(2, "Tandatangani dokumen")
     note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
          "Hasilnya berupa file <code>.sig</code> dan <b>QR code</b> yang bisa ditempel di CV.")
-    signer = st.text_input("Nama penanda tangan", placeholder="Contoh: Varelino")
+    signer = st.text_input("Nama penanda tangan", placeholder="")
     doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
     pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
     sign_pw = st.text_input("Kata sandi kunci privat", type="password", key="sign_pw",
