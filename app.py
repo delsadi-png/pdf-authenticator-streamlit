@@ -94,8 +94,14 @@ def parse_payload(text: str) -> dict:
 
 
 def make_qr_png(payload: str) -> bytes:
-    level = ERROR_CORRECT_M if len(payload) < 500 else ERROR_CORRECT_L
-    qr = qrcode.QRCode(error_correction=level, box_size=8, border=4)
+    """QR dengan piksel per modul cukup besar dan zona tenang 4 modul agar mudah dipindai."""
+    level = ERROR_CORRECT_M if len(payload) < 300 else ERROR_CORRECT_L  # data panjang: L supaya QR tidak terlalu padat
+    probe = qrcode.QRCode(error_correction=level, box_size=1, border=4)
+    probe.add_data(payload)
+    probe.make(fit=True)
+    modules = probe.modules_count + 8
+    box = max(10, -(-1600 // modules))          # lebar gambar minimal sekitar 1600 px
+    qr = qrcode.QRCode(error_correction=level, box_size=box, border=4)
     qr.add_data(payload)
     qr.make(fit=True)
     buf = io.BytesIO()
@@ -104,12 +110,35 @@ def make_qr_png(payload: str) -> bytes:
 
 
 def decode_qr(image_bytes: bytes) -> str:
-    """Kembalikan teks di dalam QR, atau string kosong kalau tidak terbaca."""
+    """Baca QR dengan beberapa percobaan (detektor, skala, ambang) agar QR padat tetap terbaca."""
     img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return ""
-    text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
-    return text
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.copyMakeBorder(gray, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+    detectors = []
+    if hasattr(cv2, "QRCodeDetectorAruco"):
+        detectors.append(cv2.QRCodeDetectorAruco())
+    detectors.append(cv2.QRCodeDetector())
+
+    candidates = [gray]
+    big = max(gray.shape) > 2000
+    for scale in (0.5, 0.75, 1.5, 2.0):
+        if scale > 1 and big:
+            continue
+        interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        candidates.append(cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interp))
+    candidates.append(cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+
+    for im in candidates:
+        for det in detectors:
+            try:
+                text, _, _ = det.detectAndDecode(im)
+            except cv2.error:
+                continue
+            if text:
+                return text
+    return ""
 
 
 # ============================================================ GAYA
@@ -196,7 +225,7 @@ with tab2:
     step(2, "Tandatangani dokumen")
     note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
          "Hasilnya berupa file <code>.sig</code> dan <b>QR code</b> yang bisa ditempel di CV.")
-    signer = st.text_input("Nama penanda tangan:", placeholder="")
+    signer = st.text_input("Nama penanda tangan:")
     doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
     pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
     with_sig = st.checkbox("Sertakan tanda tangan di dalam QR (QR bisa diverifikasi mandiri)", value=True,
@@ -212,9 +241,13 @@ with tab2:
                 ms = (time.perf_counter() - t) * 1000
                 digest = sha3_hex(data)
                 payload = build_payload(signer.strip() or "Tanpa nama", digest, sig if with_sig else None)
+                qr_png = make_qr_png(payload) if qrcode else None
+                readable = None
+                if qr_png and cv2 is not None:      # uji baca sendiri sebelum ditampilkan
+                    readable = decode_qr(qr_png) == payload
                 st.session_state["sig_result"] = dict(
                     sig=sig, name=doc.name, ms=ms, digest=digest, size=len(data), payload=payload,
-                    qr=make_qr_png(payload) if qrcode else None)
+                    qr=qr_png, readable=readable, dense=len(payload) > 700)
             except Exception as e:
                 st.session_state.pop("sig_result", None)
                 st.error(f"Gagal menandatangani. Pastikan ini kunci privat yang benar. ({e})")
@@ -233,14 +266,21 @@ with tab2:
 
         st.subheader("QR code tanda tangan")
         if r["qr"]:
-            qc1, qc2 = st.columns([1, 1.3])
-            qc1.image(r["qr"], width=240)
-            with qc2:
-                st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
-                            "Siapa pun yang memindainya akan melihat informasi berikut:")
-                st.code(r["payload"].split("Signature:")[0].strip(), language=None)
-                st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
-                                   "image/png", use_container_width=True)
+            if r["readable"] is False:
+                st.error("QR ini gagal lolos uji baca otomatis. Matikan opsi 'Sertakan tanda tangan di dalam QR' "
+                         "atau pakai kunci 2048-bit agar QR lebih sederhana, lalu buat ulang.")
+            elif r["readable"]:
+                st.success("QR lolos uji baca otomatis.")
+            if r["dense"]:
+                st.info("QR ini padat karena memuat tanda tangan. Pindai dari file PNG yang diunduh "
+                        "(layar penuh, terang) atau cetak cukup besar. Untuk QR yang lebih mudah dipindai, "
+                        "matikan opsi menyertakan tanda tangan.")
+            st.image(r["qr"], width=420 if r["dense"] else 320)
+            st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
+                        "Siapa pun yang memindainya akan melihat informasi berikut:")
+            st.code(r["payload"].split("Signature:")[0].strip(), language=None)
+            st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
+                               "image/png", use_container_width=True)
             st.caption("Catatan: QR ditempel setelah CV ditandatangani. Tanda tangan dihitung dari file "
                        "aslinya, jadi tempelkan QR pada salinan, lalu bagikan file asli untuk diverifikasi.")
         else:
@@ -273,9 +313,8 @@ with tab3:
         vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
         sig_bytes = vsig.getvalue() if vsig else None
     else:
-        note("Unggah foto atau tangkapan layar QR, atau tempel teks hasil pindaian.")
+        note("Unggah foto atau tangkapan layar QR code.")
         qimg = st.file_uploader("Gambar QR code", type=["png", "jpg", "jpeg"], key="v_qr")
-        qtext = st.text_area("atau tempel teks QR", height=110, key="v_qrtext")
         text = ""
         if qimg:
             if cv2 is None:
@@ -283,8 +322,7 @@ with tab3:
             else:
                 text = decode_qr(qimg.getvalue())
                 if not text:
-                    st.error("QR tidak terbaca. Coba gambar yang lebih jelas atau tempel teksnya.")
-        text = text or qtext
+                    st.error("QR tidak terbaca. Pakai file PNG hasil unduhan, atau foto yang tegak, terang, dan tidak buram.")
         qr_info = parse_payload(text) if text else {}
         if qr_info:
             st.markdown("**Isi QR**")
