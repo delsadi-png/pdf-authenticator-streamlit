@@ -2,13 +2,26 @@
 PDF Authenticator & Signer  -  RSA-PSS + SHA3-256
 Jalankan:  streamlit run app.py
 """
-import time
+import base64
 import hashlib
+import io
+import time
 
 import streamlit as st
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+try:  # pembuat QR
+    import qrcode
+    from qrcode.constants import ERROR_CORRECT_L, ERROR_CORRECT_M
+except ImportError:
+    qrcode = None
+try:  # pembaca QR
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
 
 st.set_page_config(page_title="PDF Authenticator & Signer", page_icon="🔏", layout="centered")
 
@@ -52,6 +65,51 @@ def verify_data(data: bytes, sig: bytes, pub_pem: bytes) -> bool:
 
 def sha3_hex(data: bytes) -> str:
     return hashlib.sha3_256(data).hexdigest()
+
+
+
+# ============================================================ QR CODE
+ALGO_LABEL = "RSA-PSS + SHA3-256"
+
+
+def build_payload(signer: str, digest: str, sig: bytes | None) -> str:
+    lines = [
+        "Status: CV ditandatangani digital (RSA-PSS)",
+        f"Signer: {signer}",
+        f"Algoritma: {ALGO_LABEL}",
+        f"Fingerprint: {digest}",
+    ]
+    if sig is not None:
+        lines.append("Signature: " + base64.b64encode(sig).decode())
+    return "\n".join(lines)
+
+
+def parse_payload(text: str) -> dict:
+    info = {}
+    for line in text.strip().splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            info[k.strip()] = v.strip()
+    return info
+
+
+def make_qr_png(payload: str) -> bytes:
+    level = ERROR_CORRECT_M if len(payload) < 500 else ERROR_CORRECT_L
+    qr = qrcode.QRCode(error_correction=level, box_size=8, border=4)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    buf = io.BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def decode_qr(image_bytes: bytes) -> str:
+    """Kembalikan teks di dalam QR, atau string kosong kalau tidak terbaca."""
+    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return ""
+    text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+    return text
 
 
 # ============================================================ GAYA
@@ -137,9 +195,13 @@ with tab1:
 with tab2:
     step(2, "Tandatangani dokumen")
     note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
-         "Ubah satu bit saja, hash berubah total dan tanda tangan tidak lagi cocok.")
+         "Hasilnya berupa file <code>.sig</code> dan <b>QR code</b> yang bisa ditempel di CV.")
+    signer = st.text_input("Nama penanda tangan", placeholder="Contoh: Varelino")
     doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
     pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
+    with_sig = st.checkbox("Sertakan tanda tangan di dalam QR (QR bisa diverifikasi mandiri)", value=True,
+                           help="Kalau dimatikan, QR lebih sederhana dan mudah dipindai, "
+                                "tetapi hanya memuat fingerprint.")
 
     if doc and pk:
         data, key_bytes = doc.getvalue(), pk.getvalue()
@@ -147,9 +209,12 @@ with tab2:
             try:
                 t = time.perf_counter()
                 sig = sign_data(data, key_bytes)
+                ms = (time.perf_counter() - t) * 1000
+                digest = sha3_hex(data)
+                payload = build_payload(signer.strip() or "Tanpa nama", digest, sig if with_sig else None)
                 st.session_state["sig_result"] = dict(
-                    sig=sig, name=doc.name, ms=(time.perf_counter() - t) * 1000,
-                    digest=sha3_hex(data), size=len(data))
+                    sig=sig, name=doc.name, ms=ms, digest=digest, size=len(data), payload=payload,
+                    qr=make_qr_png(payload) if qrcode else None)
             except Exception as e:
                 st.session_state.pop("sig_result", None)
                 st.error(f"Gagal menandatangani. Pastikan ini kunci privat yang benar. ({e})")
@@ -161,43 +226,102 @@ with tab2:
         m1.metric("Waktu", f"{r['ms']:.1f} ms")
         m2.metric("Tanda tangan", f"{len(r['sig'])} byte")
         m3.metric("Ukuran dokumen", f"{r['size']:,} B")
-        st.caption("SHA3-256 dokumen")
+        st.caption("SHA3-256 dokumen (fingerprint)")
         st.markdown(f'<div class="mono">{r["digest"]}</div>', unsafe_allow_html=True)
         st.download_button("📥 Unduh tanda tangan (.sig)", r["sig"], f"{r['name']}.sig",
                            "application/octet-stream", use_container_width=True)
 
+        st.subheader("QR code tanda tangan")
+        if r["qr"]:
+            qc1, qc2 = st.columns([1, 1.3])
+            qc1.image(r["qr"], width=240)
+            with qc2:
+                st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
+                            "Siapa pun yang memindainya akan melihat informasi berikut:")
+                st.code(r["payload"].split("Signature:")[0].strip(), language=None)
+                st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
+                                   "image/png", use_container_width=True)
+            st.caption("Catatan: QR ditempel setelah CV ditandatangani. Tanda tangan dihitung dari file "
+                       "aslinya, jadi tempelkan QR pada salinan, lalu bagikan file asli untuk diverifikasi.")
+        else:
+            st.warning("Pustaka QR belum terpasang. Jalankan: pip install \"qrcode[pil]\"")
+
 # ============================================================ TAB 3
+def show_result(ok: bool):
+    if ok:
+        st.balloons()
+        st.markdown(
+            '<div class="result ok"><h3>✅ Dokumen asli dan valid</h3>'
+            "<p>Tanda tangan cocok dengan isi dokumen dan kunci publik ini. "
+            "Dokumen tidak berubah sejak ditandatangani.</p></div>", unsafe_allow_html=True)
+    else:
+        st.markdown(
+            '<div class="result bad"><h3>❌ Verifikasi gagal</h3>'
+            "<p>Tanda tangan tidak cocok. Kemungkinannya: isi dokumen sudah diubah, "
+            "tanda tangan rusak, atau kunci publik bukan pasangan dari kunci yang dipakai "
+            "menandatangani. Secara matematis ketiganya tidak bisa dibedakan.</p></div>",
+            unsafe_allow_html=True)
+
+
 with tab3:
     step(3, "Verifikasi keaslian")
-    note("Butuh tiga hal: dokumen, file tanda tangan <code>.sig</code>, dan kunci publik penanda tangan.")
+    mode = st.radio("Tanda tangan diberikan lewat", ["File .sig", "QR code"], horizontal=True)
     vdoc = st.file_uploader("Dokumen yang diperiksa", key="v_doc")
-    vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
+
+    qr_info, sig_bytes = {}, None
+    if mode == "File .sig":
+        vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
+        sig_bytes = vsig.getvalue() if vsig else None
+    else:
+        note("Unggah foto atau tangkapan layar QR, atau tempel teks hasil pindaian.")
+        qimg = st.file_uploader("Gambar QR code", type=["png", "jpg", "jpeg"], key="v_qr")
+        qtext = st.text_area("atau tempel teks QR", height=110, key="v_qrtext")
+        text = ""
+        if qimg:
+            if cv2 is None:
+                st.warning("Pembaca QR belum terpasang. Jalankan: pip install opencv-python-headless")
+            else:
+                text = decode_qr(qimg.getvalue())
+                if not text:
+                    st.error("QR tidak terbaca. Coba gambar yang lebih jelas atau tempel teksnya.")
+        text = text or qtext
+        qr_info = parse_payload(text) if text else {}
+        if qr_info:
+            st.markdown("**Isi QR**")
+            for label in ("Status", "Signer", "Algoritma", "Fingerprint"):
+                if label in qr_info:
+                    st.markdown(f"- **{label}:** `{qr_info[label]}`")
+            if "Signature" in qr_info:
+                try:
+                    sig_bytes = base64.b64decode(qr_info["Signature"])
+                except Exception:
+                    st.error("Bagian Signature di QR rusak.")
+
     vpub = st.file_uploader("Kunci publik (.pem)", type=["pem"], key="v_pub")
 
-    if vdoc and vsig and vpub:
+    if mode == "QR code" and qr_info and vdoc and "Signature" not in qr_info:
+        match = qr_info.get("Fingerprint") == sha3_hex(vdoc.getvalue())
+        st.markdown(
+            f'<div class="result {"ok" if match else "bad"}"><h3>'
+            f'{"✅ Fingerprint cocok" if match else "❌ Fingerprint tidak cocok"}</h3>'
+            "<p>QR ini tidak memuat tanda tangan, jadi hanya fingerprint yang dibandingkan. "
+            "Ini belum bukti kriptografis: untuk itu butuh file .sig atau QR yang memuat tanda tangan.</p></div>",
+            unsafe_allow_html=True)
+    elif vdoc and sig_bytes and vpub:
         if st.button("Periksa keaslian", type="primary"):
             data = vdoc.getvalue()
             try:
-                ok = verify_data(data, vsig.getvalue(), vpub.getvalue())
+                ok = verify_data(data, sig_bytes, vpub.getvalue())
             except Exception as e:
                 st.error(f"File kunci publik tidak bisa dibaca. Pastikan formatnya PEM. ({e})")
             else:
-                if ok:
-                    st.balloons()
-                    st.markdown(
-                        '<div class="result ok"><h3>✅ Dokumen asli dan valid</h3>'
-                        "<p>Tanda tangan cocok dengan isi dokumen dan kunci publik ini. "
-                        "Dokumen tidak berubah sejak ditandatangani.</p></div>",
-                        unsafe_allow_html=True)
-                else:
-                    st.markdown(
-                        '<div class="result bad"><h3>❌ Verifikasi gagal</h3>'
-                        "<p>Tanda tangan tidak cocok. Kemungkinannya: isi dokumen sudah diubah, "
-                        "file .sig rusak, atau kunci publik bukan pasangan dari kunci yang dipakai "
-                        "menandatangani. Secara matematis ketiganya tidak bisa dibedakan.</p></div>",
-                        unsafe_allow_html=True)
+                show_result(ok)
                 st.caption("SHA3-256 dokumen yang diperiksa")
                 st.markdown(f'<div class="mono">{sha3_hex(data)}</div>', unsafe_allow_html=True)
+                if qr_info.get("Fingerprint"):
+                    same = qr_info["Fingerprint"] == sha3_hex(data)
+                    st.write(f"{'✅' if same else '⚠️'} Fingerprint di QR "
+                             f"{'sama' if same else 'berbeda'} dengan hash dokumen ini.")
 
 # ============================================================ TAB 4
 with tab4:
