@@ -45,12 +45,12 @@ def verify_data(data, signature, public_key_bytes, hash_algo=hashes.SHA3_256()):
         return False
 
 # --- UI STREAMLIT ---
-st.markdown(""""
+st.markdown("""
 <div style="background-color: #2e7d32; padding: 20px; border-radius: 10px; text-align: center; color: white; margin-bottom: 25px;">
     <h1 style="margin: 0; font-size: 28px;">📄 PDF Authenticator & Signer</h1>
     <p style="margin: 5px 0 0 0; font-size: 15px; color: #e8f5e9;">Aplikasi Web Mandiri Keamanan Biodata (RSA-PSS & SHA3-256)</p>
 </div>
-""" , unsafe_allow_html=True)
+""", unsafe_allow_html=True)
 
 tab1, tab2, tab3 = st.tabs(["🔑 Generate Keys", "✍️ Sign PDF", "🔍 Verify PDF"])
 
