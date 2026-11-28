@@ -4,120 +4,168 @@ from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.exceptions import InvalidSignature
 
-st.set_page_config(page_title="PDF Authenticator & Signer", page_icon="🔒", layout="centered")
+import ipywidgets as widgets
+from IPython.display import display, HTML, clear_output
+import os
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+from cryptography.hazmat.primitives import hashes, serialization
 
-# --- FUNGSI KRIPTOGRAFI ---
-def generate_keys_bytes(key_size=2048):
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
-    public_key = private_key.public_key()
-    
-    priv_bytes = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption()
-    )
-    pub_bytes = public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    return priv_bytes, pub_bytes
+# --- 1. SECURE KEY MANAGEMENT IN MEMORY ---
+try:
+    _local_priv_key
+except NameError:
+    _local_priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _local_pub_key = _local_priv_key.public_key()
 
-def sign_data(data, private_key_bytes, hash_algo=hashes.SHA3_256()):
-    private_key = serialization.load_pem_private_key(private_key_bytes, password=None)
-    signature = private_key.sign(
-        data,
-        padding.PSS(mgf=padding.MGF1(hash_algo), salt_length=padding.PSS.MAX_LENGTH),
-        hash_algo
-    )
-    return signature
-
-def verify_data(data, signature, public_key_bytes, hash_algo=hashes.SHA3_256()):
-    try:
-        public_key = serialization.load_pem_public_key(public_key_bytes)
-        public_key.verify(
-            signature,
-            data,
-            padding.PSS(mgf=padding.MGF1(hash_algo), salt_length=padding.PSS.MAX_LENGTH),
-            hash_algo
-        )
-        return True
-    except Exception:
-        return False
-
-# --- UI STREAMLIT ---
-st.markdown("""
-<div style="background-color: #2e7d32; padding: 20px; border-radius: 10px; text-align: center; color: white; margin-bottom: 25px;">
-    <h1 style="margin: 0; font-size: 28px;">📄 PDF Authenticator & Signer</h1>
-    <p style="margin: 5px 0 0 0; font-size: 15px; color: #e8f5e9;">Aplikasi Web Mandiri Keamanan Biodata (RSA-PSS & SHA3-256)</p>
+# --- RENDER PREMIUM EMERALD HEADER ---
+display(HTML("""
+<div style="background: linear-gradient(135deg, #1b5e20 0%, #2e7d32 100%); padding: 25px; border-radius: 12px; text-align: center; color: white; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; box-shadow: 0 8px 16px rgba(0,0,0,0.1); margin-bottom: 25px;">
+    <h2 style="margin: 0; font-size: 26px; font-weight: 700;">🔒 Secure PDF Authenticator & Signer (Local)</h2>
+    <p style="margin: 6px 0 0 0; font-size: 14px; color: #a5d6a7; font-weight: 300;">
+        Sistem Penjamin Keaslian Dokumen Mandiri (Kriptografi RSA-PSS & SHA3-256)
+    </p>
 </div>
-""", unsafe_allow_html=True)
+"""))
 
-tab1, tab2, tab3 = st.tabs(["🔑 Generate Keys", "✍️ Sign PDF", "🔍 Verify PDF"])
+# --- PREMIUM STYLE WIDGETS ---
+uploader = widgets.FileUpload(
+    accept='.pdf',
+    multiple=False,
+    description='📂 Unggah File PDF',
+    style={'button_color': '#2e7d32'},
+    layout=widgets.Layout(width='98%', height='45px')
+)
 
-# TAB 1: GENERATE KEYS
-with tab1:
-    st.header("Pembangkitan Pasangan Kunci RSA")
-    st.write("Gunakan menu ini untuk membuat Kunci Privat (untuk tanda tangan) dan Kunci Publik (untuk verifikasi).")
-    key_size = st.selectbox("Ukuran Kunci (Bits)", [2048, 3072, 4096], index=0)
-    
-    if st.button("Buat Kunci Baru"):
-        priv_b, pub_b = generate_keys_bytes(key_size)
-        st.session_state['priv_key'] = priv_b
-        st.session_state['pub_key'] = pub_b
-        st.success("Pasangan kunci berhasil dibuat!")
+btn_pdf_sign = widgets.Button(
+    description='✍️ Tandatangani PDF',
+    style={'button_color': '#1b5e20', 'text_color': 'white'},
+    layout=widgets.Layout(width='48%', height='40px', margin='10px 1% 10px 0')
+)
 
-    if 'priv_key' in st.session_state:
-        st.download_button("📥 Unduh Kunci Privat (private_key.pem)", st.session_state['priv_key'], "private_key.pem", "application/x-pem-file")
-        st.download_button("📥 Unduh Kunci Publik (public_key.pem)", st.session_state['pub_key'], "public_key.pem", "application/x-pem-file")
+btn_pdf_verify = widgets.Button(
+    description='🔍 Verifikasi Keaslian',
+    style={'button_color': '#1565c0', 'text_color': 'white'},
+    layout=widgets.Layout(width='48%', height='40px', margin='10px 0 10px 1%')
+)
 
-# TAB 2: SIGN PDF
-with tab2:
-    st.header("Penandatanganan Dokumen PDF")
-    uploaded_pdf = st.file_uploader("Unggah file PDF Biodata Anda", type=["pdf"], key="sign_uploader")
-    uploaded_priv_key = st.file_uploader("Unggah Kunci Privat Anda (.pem)", type=["pem"])
+output_web_box = widgets.Output(
+    layout=widgets.Layout(
+        border='1px solid #e2e8f0',
+        padding='20px',
+        border_radius='12px',
+        min_height='140px',
+        background_color='#f8fafc'
+    )
+)
 
-    if uploaded_pdf and uploaded_priv_key:
-        pdf_bytes = uploaded_pdf.read()
-        priv_key_bytes = uploaded_priv_key.read()
-        
-        if st.button("Proses Tanda Tangan Digital"):
-            try:
-                signature = sign_data(pdf_bytes, priv_key_bytes)
-                st.success("Tanda tangan berhasil dibuat!")
-                st.download_button("📥 Unduh Signature File (.sig)", signature, f"{uploaded_pdf.name}.sig", "application/octet-stream")
-            except Exception as e:
-                st.error(f"Gagal menandatangani: {str(e)}. Pastikan file Kunci Privat benar.")
+saved_pdf_path = "biodata_terunggah.pdf"
+saved_sig_path = "biodata_signature.sig"
 
-# TAB 3: VERIFY PDF
-with tab3:
-    st.header("Verifikasi Keaslian & Deteksi Modifikasi")
-    verify_pdf = st.file_uploader("Unggah file PDF yang ingin diverifikasi", type=["pdf"], key="verify_uploader")
-    verify_sig = st.file_uploader("Unggah file Signature (.sig)", type=["sig"])
-    verify_pub_key = st.file_uploader("Unggah Kunci Publik Pengirim (.pem)", type=["pem"], key="verify_pub")
-
-    if verify_pdf and verify_sig and verify_pub_key:
-        pdf_bytes = verify_pdf.read()
-        sig_bytes = verify_sig.read()
-        pub_key_bytes = verify_pub_key.read()
-        
-        if st.button("Mulai Verifikasi Keaslian"):
-            is_valid = verify_data(pdf_bytes, sig_bytes, pub_key_bytes)
-            if is_valid:
-                st.balloons()
-                st.markdown("""
-                <div style="background-color: #d4edda; border-left: 5px solid #28a745; padding: 15px; border-radius: 4px;">
-                    <h4 style="color: #155724; margin: 0 0 5px 0;">🟢 DOKUMEN ASLI & VALID</h4>
-                    <p style="color: #155724; margin: 0; font-size: 14px;">
-                        Verifikasi Sukses! Dokumen biodata ini terbukti otentik dan belum mengalami modifikasi apa pun.
-                    </p>
-                </div>
-                """, unsafe_allow_html=True)
+def dapatkan_konten_dan_nama_file():
+    if not uploader.value:
+        return None, None
+    try:
+        if isinstance(uploader.value, (list, tuple)):
+            file_info = uploader.value[0]
+            return file_info['content'], file_info['name']
+        elif isinstance(uploader.value, dict):
+            first_key = list(uploader.value.keys())[0]
+            file_info = uploader.value[first_key]
+            if 'content' in file_info:
+                return file_info['content'], first_key
             else:
-                st.markdown("""
-                <div style="background-color: #f8d7da; border-left: 5px solid #dc3545; padding: 15px; border-radius: 4px;">
-                    <h4 style="color: #721c24; margin: 0 0 5px 0;">🔴 VERIFIKASI GAGAL (MODIFIKASI TERDETEKSI!)</h4>
-                    <p style="color: #721c24; margin: 0; font-size: 14px;">
-                        Peringatan: Tanda tangan tidak valid atau dokumen telah mengalami perubahan setelah ditandatangani.
-                    </p>
-                </div>
-                """, unsafe_allow_html=True)
+                return file_info['metadata']['content'], first_key
+    except Exception as e:
+        print(f"Error: {e}")
+    return None, None
+
+# --- BUTTON ACTION HANDLERS ---
+def on_pdf_sign_clicked(b):
+    with output_web_box:
+        clear_output()
+        file_content, file_name = dapatkan_konten_dan_nama_file()
+        if file_content is None:
+            display(HTML("<p style='color: #dc2626; font-weight: bold; font-family: sans-serif;'>☐ Kesalahan: Silakan unggah file PDF terlebih dahulu!</p>"))
+            return
+
+        with open(saved_pdf_path, "wb") as f:
+            f.write(bytes(file_content))
+
+        with open(saved_pdf_path, "rb") as f:
+            data_to_sign = f.read()
+
+        signature = _local_priv_key.sign(
+            data_to_sign,
+            padding.PSS(mgf=padding.MGF1(hashes.SHA3_256()), salt_length=padding.PSS.MAX_LENGTH),
+            hashes.SHA3_256()
+        )
+
+        with open(saved_sig_path, "wb") as f:
+            f.write(signature)
+
+        success_html = "<div style='background-color: #e8f5e9; border-left: 6px solid #2e7d32; padding: 20px; border-radius: 8px; font-family: sans-serif;'>"
+        success_html += "<h4 style='color: #1b5e20; margin: 0 0 5px 0; font-weight: 700;'>✨ PDF Berhasil Ditandatangani!</h4>"
+        success_html += "<p style='color: #333; margin: 0 0 10px 0; font-size: 14px;'>File <b>'" + str(file_name) + "'</b> telah sukses diverifikasi & ditandatangani menggunakan standar aman RSA-PSS.</p>"
+        success_html += "<p style='color: #555; font-size: 12px; margin: 0; line-height: 1.5;'>"
+        success_html += "📍 File disimpan sementara ke runtime: <code>" + saved_pdf_path + "</code><br>"
+        success_html += "🔑 Kunci tanda tangan di memori berhasil mengamankan file!"
+        success_html += "</p></div>"
+        display(HTML(success_html))
+
+def on_pdf_verify_clicked(b):
+    with output_web_box:
+        clear_output()
+        if not os.path.exists(saved_pdf_path) or not os.path.exists(saved_sig_path):
+            display(HTML("<p style='color: #dc2626; font-weight: bold; font-family: sans-serif;'>☐ Kesalahan: Tanda tangan belum dibuat. Silakan klik Tandatangani PDF terlebih dahulu!</p>"))
+            return
+
+        file_content, file_name = dapatkan_konten_dan_nama_file()
+        if file_content is None:
+            display(HTML("<p style='color: #dc2626; font-weight: bold; font-family: sans-serif;'>☐ Kesalahan: Silakan unggah file PDF yang ingin Anda verifikasi!</p>"))
+            return
+
+        temp_verify_path = "temp_verifikasi.pdf"
+        with open(temp_verify_path, "wb") as f:
+            f.write(bytes(file_content))
+
+        with open(temp_verify_path, "rb") as f:
+            data_to_verify = f.read()
+        with open(saved_sig_path, "rb") as f:
+            signature_to_verify = f.read()
+
+        try:
+            _local_pub_key.verify(
+                signature_to_verify,
+                data_to_verify,
+                padding.PSS(mgf=padding.MGF1(hashes.SHA3_256()), salt_length=padding.PSS.MAX_LENGTH),
+                hashes.SHA3_256()
+            )
+            is_valid = True
+        except Exception:
+            is_valid = False
+
+        if os.path.exists(temp_verify_path):
+            os.remove(temp_verify_path)
+
+        if is_valid:
+            res_html = "<div style='background-color: #d4edda; border-left: 6px solid #28a745; padding: 20px; border-radius: 8px; font-family: sans-serif;'>"
+            res_html += "<h4 style='color: #155724; margin: 0 0 5px 0; font-weight: 700;'>✔ DOKUMEN ASLI & VALID</h4>"
+            res_html += "<p style='color: #155724; margin: 0; font-size: 14px;'><b>Sukses!</b> Dokumen biodata <b>'" + str(file_name) + "'</b> terbukti asli 100% dan tidak mengalami modifikasi apa pun sejak ditandatangani.</p></div>"
+        else:
+            res_html = "<div style='background-color: #f8d7da; border-left: 6px solid #dc3545; padding: 20px; border-radius: 8px; font-family: sans-serif;'>"
+            res_html += "<h4 style='color: #721c24; margin: 0 0 5px 0; font-weight: 700;'>✖ VERIFIKASI GAGAL (MODIFIKASI TERDETEKSI)</h4>"
+            res_html += "<p style='color: #721c24; margin: 0; font-size: 14px;'><b>Peringatan Keamanan!</b> Isi dokumen <b>'" + str(file_name) + "'</b> tidak cocok dengan tanda tangan digital terdaftar! Dokumen mungkin telah dimanipulasi.</p></div>"
+        display(HTML(res_html))
+
+btn_pdf_sign.on_click(on_pdf_sign_clicked)
+btn_pdf_verify.on_click(on_pdf_verify_clicked)
+
+# --- DASHBOARD LAYOUT ---
+display(widgets.VBox([
+    widgets.HTML("<p style='font-family: sans-serif; margin-bottom: 5px; color: #475569;'><b>Langkah 1:</b> Pilih file PDF biodata Anda.</p>"),
+    uploader,
+    widgets.HTML("<p style='font-family: sans-serif; margin-top: 15px; margin-bottom: 5px; color: #475569;'><b>Langkah 2:</b> Pilih tindakan berikut.</p>"),
+    widgets.HBox([btn_pdf_sign, btn_pdf_verify]),
+    widgets.HTML("<p style='font-family: sans-serif; margin-top: 15px; margin-bottom: 5px; color: #475569;'><b>Status Keamanan Dokumen:</b></p>"),
+    output_web_box
+]))
