@@ -1,123 +1,251 @@
+"""
+PDF Authenticator & Signer  -  RSA-PSS + SHA3-256
+Jalankan:  streamlit run app.py
+"""
+import time
+import hashlib
+
 import streamlit as st
-import os
-from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-st.set_page_config(page_title="PDF Authenticator & Signer", page_icon="🔒", layout="centered")
+st.set_page_config(page_title="PDF Authenticator & Signer", page_icon="🔏", layout="centered")
 
-# --- FUNGSI KRIPTOGRAFI ---
-def generate_keys_bytes(key_size=2048):
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
-    public_key = private_key.public_key()
-    
-    priv_bytes = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption()
+HASH = hashes.SHA3_256()
+SALT = HASH.digest_size  # 32 byte, standar umum untuk RSA-PSS
+
+
+# ============================================================ KRIPTOGRAFI
+def _pss():
+    return padding.PSS(mgf=padding.MGF1(HASH), salt_length=SALT)
+
+
+def generate_keys(bits: int):
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    priv_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
     )
-    pub_bytes = public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    return priv_bytes, pub_bytes
+    return priv_pem, pub_pem
 
-def sign_data(data, private_key_bytes, hash_algo=hashes.SHA3_256()):
-    private_key = serialization.load_pem_private_key(private_key_bytes, password=None)
-    signature = private_key.sign(
-        data,
-        padding.PSS(mgf=padding.MGF1(hash_algo), salt_length=padding.PSS.MAX_LENGTH),
-        hash_algo
-    )
-    return signature
 
-def verify_data(data, signature, public_key_bytes, hash_algo=hashes.SHA3_256()):
+def sign_data(data: bytes, priv_pem: bytes) -> bytes:
+    key = serialization.load_pem_private_key(priv_pem, password=None)
+    return key.sign(data, _pss(), HASH)
+
+
+def verify_data(data: bytes, sig: bytes, pub_pem: bytes) -> bool:
+    """True / False untuk tanda tangan; error format kunci dilempar ke pemanggil."""
+    key = serialization.load_pem_public_key(pub_pem)
     try:
-        public_key = serialization.load_pem_public_key(public_key_bytes)
-        public_key.verify(
-            signature,
-            data,
-            padding.PSS(mgf=padding.MGF1(hash_algo), salt_length=padding.PSS.MAX_LENGTH),
-            hash_algo
-        )
+        key.verify(sig, data, _pss(), HASH)
         return True
-    except Exception:
+    except InvalidSignature:
         return False
 
-# --- UI STREAMLIT ---
-st.markdown("""
-<div style="background-color: #2e7d32; padding: 20px; border-radius: 10px; text-align: center; color: white; margin-bottom: 25px;">
-    <h1 style="margin: 0; font-size: 28px;">📄 PDF Authenticator & Signer</h1>
-    <p style="margin: 5px 0 0 0; font-size: 15px; color: #e8f5e9;">Aplikasi Web Mandiri Keamanan Biodata (RSA-PSS & SHA3-256)</p>
+
+def sha3_hex(data: bytes) -> str:
+    return hashlib.sha3_256(data).hexdigest()
+
+
+# ============================================================ GAYA
+st.markdown(
+    """
+<style>
+:root{ --g1:#0f766e; --g2:#115e59; --ink:#0f172a; --mute:#64748b; --line:#e2e8f0; }
+.block-container{ padding-top:2rem; max-width:820px; }
+.hero{ background:linear-gradient(135deg,#0f766e 0%,#134e4a 55%,#1e3a5f 100%);
+       border-radius:18px; padding:30px 28px; color:#fff; margin-bottom:22px;
+       box-shadow:0 10px 30px rgba(15,118,110,.25); position:relative; overflow:hidden; }
+.hero:after{ content:"🔏"; position:absolute; right:22px; top:8px; font-size:96px; opacity:.13; }
+.hero h1{ margin:0 0 6px 0; font-size:1.9rem; font-weight:800; letter-spacing:-.4px; color:#fff; }
+.hero p{ margin:0; color:#ccfbf1; font-size:1rem; }
+.chips{ margin-top:14px; }
+.chip{ display:inline-block; background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28);
+       border-radius:999px; padding:3px 12px; margin:0 6px 4px 0; font-size:.78rem; font-weight:600; }
+.step{ display:flex; align-items:center; gap:10px; margin:6px 0 10px 0; }
+.step b{ background:var(--g1); color:#fff; width:28px; height:28px; border-radius:50%;
+         display:inline-flex; align-items:center; justify-content:center; font-size:.85rem; }
+.step span{ font-weight:700; font-size:1.05rem; }
+.note{ background:rgba(15,118,110,.08); border-left:4px solid var(--g1); border-radius:8px;
+       padding:10px 14px; font-size:.9rem; margin:8px 0 14px 0; }
+.result{ border-radius:14px; padding:18px 20px; margin-top:14px; }
+.result h3{ margin:0 0 6px 0; font-size:1.2rem; }
+.result p{ margin:0; font-size:.93rem; line-height:1.5; }
+.result.ok{ background:#ecfdf5; border:1px solid #6ee7b7; border-left:6px solid #10b981; }
+.result.ok h3,.result.ok p{ color:#065f46; }
+.result.bad{ background:#fef2f2; border:1px solid #fca5a5; border-left:6px solid #ef4444; }
+.result.bad h3,.result.bad p{ color:#991b1b; }
+.mono{ font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.76rem; word-break:break-all;
+       background:rgba(100,116,139,.12); border-radius:8px; padding:8px 10px; margin-top:6px; }
+.stTabs [data-baseweb="tab"]{ font-weight:600; }
+div.stButton>button, div.stDownloadButton>button{ border-radius:10px; font-weight:600; }
+div.stButton>button[kind="primary"]{ background:var(--g1); border-color:var(--g1); }
+</style>
+<div class="hero">
+  <h1>PDF Authenticator &amp; Signer</h1>
+  <p>Tanda tangan digital untuk biodata/CV. Buktikan keaslian, deteksi perubahan sekecil apa pun.</p>
+  <div class="chips"><span class="chip">RSA-PSS</span><span class="chip">SHA3-256</span>
+  <span class="chip">Salt 32 byte</span><span class="chip">MGF1</span></div>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-tab1, tab2, tab3 = st.tabs(["🔑 Generate Keys", "✍️ Sign PDF", "🔍 Verify PDF"])
 
-# TAB 1: GENERATE KEYS
+def step(n, text):
+    st.markdown(f'<div class="step"><b>{n}</b><span>{text}</span></div>', unsafe_allow_html=True)
+
+
+def note(text):
+    st.markdown(f'<div class="note">{text}</div>', unsafe_allow_html=True)
+
+
+tab1, tab2, tab3, tab4 = st.tabs(["🔑 Kunci", "✍️ Tanda Tangan", "🔍 Verifikasi", "📊 Eksperimen"])
+
+# ============================================================ TAB 1
 with tab1:
-    st.header("Pembangkitan Pasangan Kunci RSA")
-    st.write("Gunakan menu ini untuk membuat Kunci Privat (untuk tanda tangan) dan Kunci Publik (untuk verifikasi).")
-    key_size = st.selectbox("Ukuran Kunci (Bits)", [2048, 3072, 4096], index=0)
-    
-    if st.button("Buat Kunci Baru"):
-        priv_b, pub_b = generate_keys_bytes(key_size)
-        st.session_state['priv_key'] = priv_b
-        st.session_state['pub_key'] = pub_b
-        st.success("Pasangan kunci berhasil dibuat!")
+    step(1, "Buat pasangan kunci RSA")
+    note("<b>Kunci privat</b> dipakai untuk menandatangani dan harus dirahasiakan. "
+         "<b>Kunci publik</b> boleh dibagikan agar orang lain bisa memverifikasi.")
+    bits = st.select_slider("Ukuran kunci (bit)", options=[2048, 3072, 4096], value=2048)
 
-    if 'priv_key' in st.session_state:
-        st.download_button("📥 Unduh Kunci Privat (private_key.pem)", st.session_state['priv_key'], "private_key.pem", "application/x-pem-file")
-        st.download_button("📥 Unduh Kunci Publik (public_key.pem)", st.session_state['pub_key'], "public_key.pem", "application/x-pem-file")
+    if st.button("Buat kunci baru", type="primary"):
+        with st.spinner("Membuat kunci..."):
+            t = time.perf_counter()
+            priv_pem, pub_pem = generate_keys(bits)
+            st.session_state.update(priv=priv_pem, pub=pub_pem, key_bits=bits,
+                                    key_time=time.perf_counter() - t)
 
-# TAB 2: SIGN PDF
+    if "priv" in st.session_state:
+        st.success(f"Kunci {st.session_state['key_bits']}-bit siap "
+                   f"({st.session_state['key_time']:.2f} detik).")
+        c1, c2 = st.columns(2)
+        c1.download_button("📥 Kunci privat (.pem)", st.session_state["priv"],
+                           "private_key.pem", "application/x-pem-file", use_container_width=True)
+        c2.download_button("📥 Kunci publik (.pem)", st.session_state["pub"],
+                           "public_key.pem", "application/x-pem-file", use_container_width=True)
+        st.caption("Kunci privat ini tidak dienkripsi. Di dunia nyata, lindungi dengan kata sandi.")
+
+# ============================================================ TAB 2
 with tab2:
-    st.header("Penandatanganan Dokumen PDF")
-    uploaded_pdf = st.file_uploader("Unggah file PDF Biodata Anda", type=["pdf"], key="sign_uploader")
-    uploaded_priv_key = st.file_uploader("Unggah Kunci Privat Anda (.pem)", type=["pem"])
+    step(2, "Tandatangani dokumen")
+    note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
+         "Ubah satu bit saja, hash berubah total dan tanda tangan tidak lagi cocok.")
+    doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
+    pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
 
-    if uploaded_pdf and uploaded_priv_key:
-        pdf_bytes = uploaded_pdf.read()
-        priv_key_bytes = uploaded_priv_key.read()
-        
-        if st.button("Proses Tanda Tangan Digital"):
+    if doc and pk:
+        data, key_bytes = doc.getvalue(), pk.getvalue()
+        if st.button("Tandatangani sekarang", type="primary"):
             try:
-                signature = sign_data(pdf_bytes, priv_key_bytes)
-                st.success("Tanda tangan berhasil dibuat!")
-                st.download_button("📥 Unduh Signature File (.sig)", signature, f"{uploaded_pdf.name}.sig", "application/octet-stream")
+                t = time.perf_counter()
+                sig = sign_data(data, key_bytes)
+                st.session_state["sig_result"] = dict(
+                    sig=sig, name=doc.name, ms=(time.perf_counter() - t) * 1000,
+                    digest=sha3_hex(data), size=len(data))
             except Exception as e:
-                st.error(f"Gagal menandatangani: {str(e)}. Pastikan file Kunci Privat benar.")
+                st.session_state.pop("sig_result", None)
+                st.error(f"Gagal menandatangani. Pastikan ini kunci privat yang benar. ({e})")
 
-# TAB 3: VERIFY PDF
+    r = st.session_state.get("sig_result")
+    if r:
+        st.success("Tanda tangan berhasil dibuat.")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Waktu", f"{r['ms']:.1f} ms")
+        m2.metric("Tanda tangan", f"{len(r['sig'])} byte")
+        m3.metric("Ukuran dokumen", f"{r['size']:,} B")
+        st.caption("SHA3-256 dokumen")
+        st.markdown(f'<div class="mono">{r["digest"]}</div>', unsafe_allow_html=True)
+        st.download_button("📥 Unduh tanda tangan (.sig)", r["sig"], f"{r['name']}.sig",
+                           "application/octet-stream", use_container_width=True)
+
+# ============================================================ TAB 3
 with tab3:
-    st.header("Verifikasi Keaslian & Deteksi Modifikasi")
-    verify_pdf = st.file_uploader("Unggah file PDF yang ingin diverifikasi", type=["pdf"], key="verify_uploader")
-    verify_sig = st.file_uploader("Unggah file Signature (.sig)", type=["sig"])
-    verify_pub_key = st.file_uploader("Unggah Kunci Publik Pengirim (.pem)", type=["pem"], key="verify_pub")
+    step(3, "Verifikasi keaslian")
+    note("Butuh tiga hal: dokumen, file tanda tangan <code>.sig</code>, dan kunci publik penanda tangan.")
+    vdoc = st.file_uploader("Dokumen yang diperiksa", key="v_doc")
+    vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
+    vpub = st.file_uploader("Kunci publik (.pem)", type=["pem"], key="v_pub")
 
-    if verify_pdf and verify_sig and verify_pub_key:
-        pdf_bytes = verify_pdf.read()
-        sig_bytes = verify_sig.read()
-        pub_key_bytes = verify_pub_key.read()
-        
-        if st.button("Mulai Verifikasi Keaslian"):
-            is_valid = verify_data(pdf_bytes, sig_bytes, pub_key_bytes)
-            if is_valid:
-                st.balloons()
-                st.markdown("""
-                <div style="background-color: #d4edda; border-left: 5px solid #28a745; padding: 15px; border-radius: 4px;">
-                    <h4 style="color: #155724; margin: 0 0 5px 0;">🟢 DOKUMEN ASLI & VALID</h4>
-                    <p style="color: #155724; margin: 0; font-size: 14px;">
-                        Verifikasi Sukses! Dokumen biodata ini terbukti otentik dan belum mengalami modifikasi apa pun.
-                    </p>
-                </div>
-                """, unsafe_allow_html=True)
+    if vdoc and vsig and vpub:
+        if st.button("Periksa keaslian", type="primary"):
+            data = vdoc.getvalue()
+            try:
+                ok = verify_data(data, vsig.getvalue(), vpub.getvalue())
+            except Exception as e:
+                st.error(f"File kunci publik tidak bisa dibaca. Pastikan formatnya PEM. ({e})")
             else:
-                st.markdown("""
-                <div style="background-color: #f8d7da; border-left: 5px solid #dc3545; padding: 15px; border-radius: 4px;">
-                    <h4 style="color: #721c24; margin: 0 0 5px 0;">🔴 VERIFIKASI GAGAL (MODIFIKASI TERDETEKSI!)</h4>
-                    <p style="color: #721c24; margin: 0; font-size: 14px;">
-                        Peringatan: Tanda tangan tidak valid atau dokumen telah mengalami perubahan setelah ditandatangani.
-                    </p>
-                </div>
-                """, unsafe_allow_html=True)
+                if ok:
+                    st.balloons()
+                    st.markdown(
+                        '<div class="result ok"><h3>✅ Dokumen asli dan valid</h3>'
+                        "<p>Tanda tangan cocok dengan isi dokumen dan kunci publik ini. "
+                        "Dokumen tidak berubah sejak ditandatangani.</p></div>",
+                        unsafe_allow_html=True)
+                else:
+                    st.markdown(
+                        '<div class="result bad"><h3>❌ Verifikasi gagal</h3>'
+                        "<p>Tanda tangan tidak cocok. Kemungkinannya: isi dokumen sudah diubah, "
+                        "file .sig rusak, atau kunci publik bukan pasangan dari kunci yang dipakai "
+                        "menandatangani. Secara matematis ketiganya tidak bisa dibedakan.</p></div>",
+                        unsafe_allow_html=True)
+                st.caption("SHA3-256 dokumen yang diperiksa")
+                st.markdown(f'<div class="mono">{sha3_hex(data)}</div>', unsafe_allow_html=True)
+
+# ============================================================ TAB 4
+with tab4:
+    step(4, "Eksperimen dan analisis")
+    note("Mengukur kinerja RSA-PSS pada berbagai ukuran kunci, dan menguji bahwa "
+         "perubahan 1 bit pada dokumen atau tanda tangan selalu ditolak.")
+    sizes = st.multiselect("Ukuran kunci yang diuji", [1024, 2048, 3072, 4096], default=[1024, 2048])
+    reps = st.slider("Pengulangan per ukuran (sign/verify)", 3, 30, 10)
+
+    if st.button("Jalankan eksperimen", type="primary") and sizes:
+        msg = b"BIODATA / CV\nNama: Contoh\nNIM: 0000000000\n"
+        rows, prog = [], st.progress(0.0, text="Memulai...")
+        for i, b in enumerate(sorted(sizes)):
+            prog.progress(i / len(sizes), text=f"Menguji kunci {b}-bit...")
+            t = time.perf_counter(); pr, pu = generate_keys(b); tk = time.perf_counter() - t
+            t = time.perf_counter()
+            for _ in range(reps): sig = sign_data(msg, pr)
+            ts = (time.perf_counter() - t) / reps * 1000
+            t = time.perf_counter()
+            for _ in range(reps): verify_data(msg, sig, pu)
+            tv = (time.perf_counter() - t) / reps * 1000
+            rows.append({"Kunci (bit)": b, "Keygen (s)": round(tk, 2), "Sign (ms)": round(ts, 2),
+                         "Verify (ms)": round(tv, 3), "Tanda tangan (B)": len(sig)})
+        prog.empty()
+        st.session_state["exp_rows"] = rows
+        pr, pu = generate_keys(2048)
+        sig = sign_data(msg, pr)
+        bad_sig = bytes(sig[:-1]) + bytes([sig[-1] ^ 1])
+        _, pu2 = generate_keys(2048)
+        st.session_state["exp_sec"] = [
+            ("Dokumen asli", verify_data(msg, sig, pu), True),
+            ("Dokumen diubah 1 bit", verify_data(bytes([msg[0] ^ 1]) + msg[1:], sig, pu), False),
+            ("Tanda tangan diubah 1 bit", verify_data(msg, bad_sig, pu), False),
+            ("Kunci publik orang lain", verify_data(msg, sig, pu2), False),
+            ("Dua tanda tangan dokumen sama identik?", sign_data(msg, pr) == sign_data(msg, pr), False),
+        ]
+
+    if "exp_rows" in st.session_state:
+        st.subheader("Kinerja per ukuran kunci")
+        st.dataframe(st.session_state["exp_rows"], hide_index=True, use_container_width=True)
+        import pandas as pd
+        df = pd.DataFrame(st.session_state["exp_rows"]).set_index("Kunci (bit)")[["Sign (ms)", "Verify (ms)"]]
+        st.bar_chart(df, use_container_width=True)
+        st.caption("Verifikasi jauh lebih cepat dari penandatanganan karena eksponen publik e = 65537 kecil.")
+
+        st.subheader("Uji keamanan (kunci 2048-bit)")
+        for label, got, expected in st.session_state["exp_sec"]:
+            good = got == expected
+            st.write(f"{'✅' if good else '⚠️'} **{label}** → `{got}`")
+        st.caption("Dua tanda tangan untuk dokumen yang sama berbeda karena salt acak (sifat probabilistik PSS), "
+                   "tetapi keduanya valid.")
