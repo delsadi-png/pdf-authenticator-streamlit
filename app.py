@@ -1,20 +1,16 @@
 """
-PDF Authenticator & Signer  -  VERSI 3 - Menambah enkripsi kunci privat (scrypt + AES-256-GCM)
-Jalankan:  streamlit run app_v3_enkripsi.py
+PDF Authenticator & Signer  -  VERSI 2 - Menambah QR code tanda tangan (buat dan baca)
+Jalankan:  streamlit run app_v2_qr.py
 """
 import base64
 import hashlib
 import io
-import json
-import os
 import time
 
 import streamlit as st
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 try:  # pembuat QR
     import qrcode
@@ -38,83 +34,23 @@ def _pss():
     return padding.PSS(mgf=padding.MGF1(HASH), salt_length=SALT)
 
 
-# --- Enkripsi kunci privat: scrypt (memory-hard) + AES-256-GCM (terautentikasi) ---
-SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**17, 8, 1   # ~128 MiB memori per percobaan tebak kata sandi
-BEGIN = b"-----BEGIN ENCRYPTED SIGNING KEY-----"
-END = b"-----END ENCRYPTED SIGNING KEY-----"
-
-
-def _derive(password: bytes, salt: bytes, n: int, r: int, p: int) -> bytes:
-    return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password)
-
-
-def encrypt_private(pem_plain: bytes, password: bytes) -> bytes:
-    salt, nonce = os.urandom(16), os.urandom(12)
-    head = {"v": 1, "kdf": "scrypt", "n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P,
-            "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode(),
-            "cipher": "AES-256-GCM"}
-    aad = json.dumps(head, sort_keys=True).encode()   # header ikut diautentikasi
-    ct = AESGCM(_derive(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)).encrypt(nonce, pem_plain, aad)
-    head["ct"] = base64.b64encode(ct).decode()
-    body = base64.encodebytes(json.dumps(head).encode())
-    return BEGIN + b"\n" + body + END + b"\n"
-
-
-def decrypt_private(blob: bytes, password: bytes) -> bytes:
-    """ValueError kalau kata sandi salah atau file rusak/diubah."""
-    try:
-        body = blob.replace(BEGIN, b"").replace(END, b"")
-        head = json.loads(base64.b64decode(body))
-        ct = base64.b64decode(head.pop("ct"))
-        aad = json.dumps(head, sort_keys=True).encode()
-        key = _derive(password, base64.b64decode(head["salt"]), head["n"], head["r"], head["p"])
-        return AESGCM(key).decrypt(base64.b64decode(head["nonce"]), ct, aad)
-    except Exception as e:
-        raise ValueError("Kata sandi salah atau file kunci rusak.") from e
-
-
-def generate_keys(bits: int, password: bytes | None = None):
+def generate_keys(bits: int):
     priv = rsa.generate_private_key(public_exponent=65537, key_size=bits)
-    priv_pem = priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                  serialization.NoEncryption())
-    if password:
-        priv_pem = encrypt_private(priv_pem, password)
+    priv_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
     pub_pem = priv.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
     return priv_pem, pub_pem
 
 
-def is_encrypted(priv_pem: bytes) -> bool:
-    return priv_pem.strip().startswith(BEGIN)
-
-
-def sign_data(data: bytes, priv_pem: bytes, password: bytes | None = None) -> bytes:
-    if is_encrypted(priv_pem):
-        if not password:
-            raise TypeError("kunci terenkripsi, kata sandi diperlukan")
-        priv_pem = decrypt_private(priv_pem, password)
+def sign_data(data: bytes, priv_pem: bytes) -> bytes:
     key = serialization.load_pem_private_key(priv_pem, password=None)
     return key.sign(data, _pss(), HASH)
-
-
-def key_fingerprint(pub_pem: bytes) -> str:
-    """SHA3-256 dari kunci publik (DER). Pengenal kunci yang stabil untuk jangka panjang."""
-    der = serialization.load_pem_public_key(pub_pem).public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    return hashlib.sha3_256(der).hexdigest()
-
-
-def password_problem(pw: str) -> str | None:
-    """None kalau kata sandi cukup kuat; selain itu alasan penolakannya."""
-    if len(pw) < 12:
-        return "Minimal 12 karakter."
-    classes = sum([any(c.islower() for c in pw), any(c.isupper() for c in pw),
-                   any(c.isdigit() for c in pw), any(not c.isalnum() for c in pw)])
-    if len(pw) < 16 and classes < 3:
-        return "Pakai minimal 16 karakter (frasa sandi), atau kombinasikan huruf besar, kecil, angka, dan simbol."
-    if len(set(pw)) < 6:
-        return "Terlalu banyak karakter yang sama."
-    return None
 
 
 def verify_data(data: bytes, sig: bytes, pub_pem: bytes) -> bool:
@@ -134,6 +70,7 @@ def sha3_hex(data: bytes) -> str:
 
 # ============================================================ QR CODE
 ALGO_LABEL = "RSA-PSS + SHA3-256"
+MAX_QR_CHARS = 800   # di atas ini QR terlalu padat untuk dibaca andal
 
 
 def build_payload(signer: str, digest: str, sig: bytes | None) -> str:
@@ -158,8 +95,14 @@ def parse_payload(text: str) -> dict:
 
 
 def make_qr_png(payload: str) -> bytes:
-    level = ERROR_CORRECT_M if len(payload) < 500 else ERROR_CORRECT_L
-    qr = qrcode.QRCode(error_correction=level, box_size=8, border=4)
+    """QR dengan piksel per modul cukup besar dan zona tenang 4 modul agar mudah dipindai."""
+    level = ERROR_CORRECT_M if len(payload) < 300 else ERROR_CORRECT_L  # data panjang: L supaya QR tidak terlalu padat
+    probe = qrcode.QRCode(error_correction=level, box_size=1, border=4)
+    probe.add_data(payload)
+    probe.make(fit=True)
+    modules = probe.modules_count + 8
+    box = max(10, -(-1600 // modules))          # lebar gambar minimal sekitar 1600 px
+    qr = qrcode.QRCode(error_correction=level, box_size=box, border=4)
     qr.add_data(payload)
     qr.make(fit=True)
     buf = io.BytesIO()
@@ -168,12 +111,35 @@ def make_qr_png(payload: str) -> bytes:
 
 
 def decode_qr(image_bytes: bytes) -> str:
-    """Kembalikan teks di dalam QR, atau string kosong kalau tidak terbaca."""
+    """Baca QR dengan beberapa percobaan (detektor, skala, ambang) agar QR padat tetap terbaca."""
     img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return ""
-    text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
-    return text
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.copyMakeBorder(gray, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+    detectors = []
+    if hasattr(cv2, "QRCodeDetectorAruco"):
+        detectors.append(cv2.QRCodeDetectorAruco())
+    detectors.append(cv2.QRCodeDetector())
+
+    candidates = [gray]
+    big = max(gray.shape) > 2000
+    for scale in (0.5, 0.75, 1.5, 2.0):
+        if scale > 1 and big:
+            continue
+        interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        candidates.append(cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interp))
+    candidates.append(cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+
+    for im in candidates:
+        for det in detectors:
+            try:
+                text, _, _ = det.detectAndDecode(im)
+            except cv2.error:
+                continue
+            if text:
+                return text
+    return ""
 
 
 # ============================================================ GAYA
@@ -234,58 +200,35 @@ tab1, tab2, tab3 = st.tabs(["🔑 Kunci", "✍️ Tanda Tangan", "🔍 Verifikas
 # ============================================================ TAB 1
 with tab1:
     step(1, "Buat pasangan kunci RSA")
-    note("<b>Kunci privat</b> dipakai untuk menandatangani dan <b>dienkripsi dengan kata sandi</b> "
-         "(scrypt yang boros memori + AES-256-GCM) agar aman disimpan jangka panjang. "
+    note("<b>Kunci privat</b> dipakai untuk menandatangani dan harus dirahasiakan. "
          "<b>Kunci publik</b> boleh dibagikan agar orang lain bisa memverifikasi.")
-    bits = st.select_slider("Ukuran kunci (bit)", options=[2048, 3072, 4096], value=3072,
-                            help="3072-bit direkomendasikan untuk pemakaian jangka panjang.")
-    pw1 = st.text_input("Kata sandi kunci privat", type="password",
-                        help="Simpan di pengelola kata sandi. Jika hilang, kunci tidak bisa dipulihkan.")
-    pw2 = st.text_input("Ulangi kata sandi", type="password")
-    problem = password_problem(pw1) if pw1 else None
-    if pw1 and problem:
-        st.warning(problem)
-    elif pw1 and pw1 != pw2 and pw2:
-        st.warning("Kedua kata sandi belum sama.")
+    bits = st.select_slider("Ukuran kunci (bit)", options=[2048, 3072, 4096], value=2048)
 
-    ready = bool(pw1) and not problem and pw1 == pw2
-    if st.button("Buat kunci baru", type="primary", disabled=not ready):
-        with st.spinner("Membuat dan mengenkripsi kunci..."):
+    if st.button("Buat kunci baru", type="primary"):
+        with st.spinner("Membuat kunci..."):
             t = time.perf_counter()
-            priv_pem, pub_pem = generate_keys(bits, pw1.encode())
+            priv_pem, pub_pem = generate_keys(bits)
             st.session_state.update(priv=priv_pem, pub=pub_pem, key_bits=bits,
-                                    key_time=time.perf_counter() - t,
-                                    key_fp=key_fingerprint(pub_pem))
+                                    key_time=time.perf_counter() - t)
 
     if "priv" in st.session_state:
-        st.success(f"Kunci {st.session_state['key_bits']}-bit siap dan terenkripsi "
+        st.success(f"Kunci {st.session_state['key_bits']}-bit siap "
                    f"({st.session_state['key_time']:.2f} detik).")
-        st.caption("Fingerprint kunci publik (SHA3-256), pengenal kunci ini")
-        st.markdown(f'<div class="mono">{st.session_state["key_fp"]}</div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2)
-        c1.download_button("📥 Kunci privat terenkripsi (.pem)", st.session_state["priv"],
+        c1.download_button("📥 Kunci privat (.pem)", st.session_state["priv"],
                            "private_key.pem", "application/x-pem-file", use_container_width=True)
         c2.download_button("📥 Kunci publik (.pem)", st.session_state["pub"],
                            "public_key.pem", "application/x-pem-file", use_container_width=True)
-        with st.expander("Tips penyimpanan jangka panjang"):
-            st.markdown(
-                "- Simpan **kata sandi** di pengelola kata sandi, terpisah dari file kunci.\n"
-                "- Buat **cadangan** `private_key.pem` di dua tempat (misalnya flashdisk dan penyimpanan terenkripsi).\n"
-                "- Catat **fingerprint** di atas, lalu bagikan lewat jalur terpisah agar orang lain bisa memastikan "
-                "kunci publik Anda asli.\n"
-                "- Ganti kunci secara berkala (misalnya tiap 2 sampai 3 tahun) dan segera jika curiga bocor.\n"
-                "- Jangan simpan kunci di folder yang tersinkron ke cloud tanpa perlindungan lain.")
+        st.caption("Kunci privat ini tidak dienkripsi. Di dunia nyata, lindungi dengan kata sandi.")
 
 # ============================================================ TAB 2
 with tab2:
     step(2, "Tandatangani dokumen")
     note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
          "Hasilnya berupa file <code>.sig</code> dan <b>QR code</b> yang bisa ditempel di CV.")
-    signer = st.text_input("Nama penanda tangan", placeholder="Contoh: Varelino")
+    signer = st.text_input("Nama penanda tangan:")
     doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
     pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
-    sign_pw = st.text_input("Kata sandi kunci privat", type="password", key="sign_pw",
-                            help="Wajib jika kunci terenkripsi.")
     with_sig = st.checkbox("Sertakan tanda tangan di dalam QR (QR bisa diverifikasi mandiri)", value=True,
                            help="Kalau dimatikan, QR lebih sederhana dan mudah dipindai, "
                                 "tetapi hanya memuat fingerprint.")
@@ -295,22 +238,27 @@ with tab2:
         if st.button("Tandatangani sekarang", type="primary"):
             try:
                 t = time.perf_counter()
-                sig = sign_data(data, key_bytes, sign_pw.encode() or None)
+                sig = sign_data(data, key_bytes)
                 ms = (time.perf_counter() - t) * 1000
                 digest = sha3_hex(data)
                 payload = build_payload(signer.strip() or "Tanpa nama", digest, sig if with_sig else None)
+                qr_png, readable, fallback = None, None, False
+                if qrcode:
+                    qr_png = make_qr_png(payload)
+                    if cv2 is not None:             # uji baca sendiri sebelum ditampilkan
+                        readable = decode_qr(qr_png) == payload
+                    too_dense = (readable is False) or (cv2 is None and len(payload) > MAX_QR_CHARS)
+                    if with_sig and too_dense:      # QR terlalu padat: pakai versi ringkas (tanpa tanda tangan)
+                        payload = build_payload(signer.strip() or "Tanpa nama", digest, None)
+                        qr_png = make_qr_png(payload)
+                        readable = (decode_qr(qr_png) == payload) if cv2 is not None else None
+                        fallback = True
                 st.session_state["sig_result"] = dict(
                     sig=sig, name=doc.name, ms=ms, digest=digest, size=len(data), payload=payload,
-                    qr=make_qr_png(payload) if qrcode else None)
-            except TypeError:
-                st.session_state.pop("sig_result", None)
-                st.error("Kunci ini terenkripsi. Isi kata sandi kunci privat.")
-            except ValueError:
-                st.session_state.pop("sig_result", None)
-                st.error("Kata sandi salah, atau file bukan kunci privat yang valid.")
+                    qr=qr_png, readable=readable, fallback=fallback, dense=len(payload) > 700)
             except Exception as e:
                 st.session_state.pop("sig_result", None)
-                st.error(f"Gagal menandatangani. ({e})")
+                st.error(f"Gagal menandatangani. Pastikan ini kunci privat yang benar. ({e})")
 
     r = st.session_state.get("sig_result")
     if r:
@@ -326,14 +274,25 @@ with tab2:
 
         st.subheader("QR code tanda tangan")
         if r["qr"]:
-            qc1, qc2 = st.columns([1, 1.3])
-            qc1.image(r["qr"], width=240)
-            with qc2:
-                st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
-                            "Siapa pun yang memindainya akan melihat informasi berikut:")
-                st.code(r["payload"].split("Signature:")[0].strip(), language=None)
-                st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
-                                   "image/png", use_container_width=True)
+            if r["fallback"]:
+                st.warning("Tanda tangan untuk kunci ini terlalu panjang untuk dimuat di satu QR yang bisa dibaca. "
+                           "QR dibuat dalam versi ringkas (status, penanda tangan, algoritma, fingerprint). "
+                           "Tanda tangan lengkap tetap ada di file .sig. Pakai kunci 2048-bit atau 3072-bit "
+                           "jika ingin tanda tangan ikut di dalam QR.")
+            if r["readable"] is False:
+                st.error("QR ini gagal lolos uji baca otomatis. Coba buat ulang tanpa menyertakan tanda tangan.")
+            elif r["readable"]:
+                st.success("QR lolos uji baca otomatis.")
+            if r["dense"]:
+                st.info("QR ini padat karena memuat tanda tangan. Pindai dari file PNG yang diunduh "
+                        "(layar penuh, terang) atau cetak cukup besar. Untuk QR yang lebih mudah dipindai, "
+                        "matikan opsi menyertakan tanda tangan.")
+            st.image(r["qr"], width=420 if r["dense"] else 320)
+            st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
+                        "Siapa pun yang memindainya akan melihat informasi berikut:")
+            st.code(r["payload"].split("Signature:")[0].strip(), language=None)
+            st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
+                               "image/png", use_container_width=True)
             st.caption("Catatan: QR ditempel setelah CV ditandatangani. Tanda tangan dihitung dari file "
                        "aslinya, jadi tempelkan QR pada salinan, lalu bagikan file asli untuk diverifikasi.")
         else:
@@ -366,9 +325,8 @@ with tab3:
         vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
         sig_bytes = vsig.getvalue() if vsig else None
     else:
-        note("Unggah foto atau tangkapan layar QR, atau tempel teks hasil pindaian.")
+        note("Unggah foto atau tangkapan layar QR code.")
         qimg = st.file_uploader("Gambar QR code", type=["png", "jpg", "jpeg"], key="v_qr")
-        qtext = st.text_area("atau tempel teks QR", height=110, key="v_qrtext")
         text = ""
         if qimg:
             if cv2 is None:
@@ -376,8 +334,7 @@ with tab3:
             else:
                 text = decode_qr(qimg.getvalue())
                 if not text:
-                    st.error("QR tidak terbaca. Coba gambar yang lebih jelas atau tempel teksnya.")
-        text = text or qtext
+                    st.error("QR tidak terbaca. Pakai file PNG hasil unduhan, atau foto yang tegak, terang, dan tidak buram.")
         qr_info = parse_payload(text) if text else {}
         if qr_info:
             st.markdown("**Isi QR**")
