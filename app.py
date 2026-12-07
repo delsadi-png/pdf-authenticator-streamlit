@@ -5,7 +5,9 @@ Jalankan:  streamlit run app_v2_qr.py
 import base64
 import hashlib
 import io
+import re
 import time
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import streamlit as st
 from cryptography.exceptions import InvalidSignature
@@ -92,6 +94,88 @@ def parse_payload(text: str) -> dict:
             k, v = line.split(": ", 1)
             info[k.strip()] = v.strip()
     return info
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def normalize_base_url(raw: str) -> str:
+    """Tambahkan http:// bila pengguna hanya mengetik alamat, lalu buang garis miring di ujung."""
+    raw = raw.strip()
+    if raw and not raw.lower().startswith(("http://", "https://")):
+        raw = "http://" + raw
+    return raw.rstrip("/")
+
+
+def build_url(base_url: str, signer: str, digest: str, sig: bytes | None) -> str:
+    """Tautan ke halaman verifikasi; data tanda tangan dibawa di parameter alamat."""
+    params = {"s": signer, "f": digest, "a": "rsa-pss-sha3-256"}
+    if sig is not None:
+        params["g"] = _b64url(sig)
+    return normalize_base_url(base_url) + "/?" + urlencode(params)
+
+
+def build_qr_text(base_url: str, signer: str, digest: str, sig: bytes | None) -> str:
+    """Isi QR: tautan bila alamat situs diisi, selain itu teks biasa."""
+    if base_url.strip():
+        return build_url(base_url, signer, digest, sig)
+    return build_payload(signer, digest, sig)
+
+
+def info_from_params(get) -> dict:
+    """Ubah parameter alamat (s, f, a, g) menjadi kamus yang sama bentuknya dengan isi QR teks."""
+    fp = (get("f") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", fp):
+        return {}
+    name = re.sub(r"[^\w .,'\-]", "", get("s") or "")[:80] or "Tanpa nama"
+    info = {"Status": "CV ditandatangani digital (RSA-PSS)", "Signer": name,
+            "Algoritma": ALGO_LABEL, "Fingerprint": fp}
+    g = get("g")
+    if g:
+        try:
+            info["Signature"] = base64.b64encode(_unb64url(g)).decode()
+        except Exception:
+            pass
+    return info
+
+
+def parse_any(text: str) -> dict:
+    """Urai isi QR, baik berupa tautan maupun teks biasa."""
+    t = text.strip()
+    if t.lower().startswith(("http://", "https://")):
+        q = parse_qs(urlparse(t).query)
+        info = info_from_params(lambda k: (q.get(k) or [None])[0])
+        if info:
+            info["Alamat"] = t.split("?", 1)[0]
+        return info
+    return parse_payload(t)
+
+
+def payload_preview(payload: str) -> str:
+    """Teks yang ditampilkan ke pengguna (tanpa tanda tangan yang panjang)."""
+    info = parse_any(payload)
+    lines = [f"Tujuan saat dipindai: {info['Alamat']}"] if "Alamat" in info else []
+    lines += [f"{k}: {info[k]}" for k in ("Status", "Signer", "Algoritma", "Fingerprint") if k in info]
+    return "\n".join(lines)
+
+
+def show_qr_info(info: dict):
+    """Tampilkan isi QR dan kembalikan tanda tangan (byte) bila ada."""
+    st.markdown("**Isi QR**")
+    for label in ("Alamat", "Status", "Signer", "Algoritma", "Fingerprint"):
+        if label in info:
+            st.markdown(f"- **{label}:** `{info[label]}`")
+    if "Signature" in info:
+        try:
+            return base64.b64decode(info["Signature"])
+        except Exception:
+            st.error("Bagian Signature di QR rusak.")
+    return None
 
 
 def make_qr_png(payload: str) -> bytes:
@@ -195,6 +279,11 @@ def note(text):
     st.markdown(f'<div class="note">{text}</div>', unsafe_allow_html=True)
 
 
+link_info = info_from_params(lambda k: st.query_params.get(k))
+if link_info:
+    st.info(f"Anda membuka tautan verifikasi dari sebuah QR code. Penanda tangan: {link_info['Signer']}. "
+            "Buka tab Verifikasi, pilih Tautan dari QR, lalu unggah dokumen dan kunci publik untuk memeriksa keasliannya.")
+
 tab1, tab2, tab3 = st.tabs(["🔑 Kunci", "✍️ Tanda Tangan", "🔍 Verifikasi"])
 
 # ============================================================ TAB 1
@@ -227,6 +316,10 @@ with tab2:
     note("Yang ditandatangani adalah <b>hash SHA3-256</b> dari isi file. "
          "Hasilnya berupa file <code>.sig</code> dan <b>QR code</b> yang bisa ditempel di CV.")
     signer = st.text_input("Nama penanda tangan:")
+    base_url = st.text_input("Alamat situs verifikasi (opsional):",
+                             help="Isi alamat aplikasi ini bila sudah bisa dibuka dari internet atau dari jaringan Wi-Fi yang sama. "
+                                  "QR yang dipindai akan membuka halaman verifikasi di alamat itu. "
+                                  "Kosongkan untuk QR berisi teks biasa.")
     doc = st.file_uploader("Dokumen biodata (PDF atau file apa pun)", key="sign_doc")
     pk = st.file_uploader("Kunci privat (.pem)", type=["pem"], key="sign_key")
     with_sig = st.checkbox("Sertakan tanda tangan di dalam QR (QR bisa diverifikasi mandiri)", value=True,
@@ -241,7 +334,7 @@ with tab2:
                 sig = sign_data(data, key_bytes)
                 ms = (time.perf_counter() - t) * 1000
                 digest = sha3_hex(data)
-                payload = build_payload(signer.strip() or "Tanpa nama", digest, sig if with_sig else None)
+                payload = build_qr_text(base_url, signer.strip() or "Tanpa nama", digest, sig if with_sig else None)
                 qr_png, readable, fallback = None, None, False
                 if qrcode:
                     qr_png = make_qr_png(payload)
@@ -249,7 +342,7 @@ with tab2:
                         readable = decode_qr(qr_png) == payload
                     too_dense = (readable is False) or (cv2 is None and len(payload) > MAX_QR_CHARS)
                     if with_sig and too_dense:      # QR terlalu padat: pakai versi ringkas (tanpa tanda tangan)
-                        payload = build_payload(signer.strip() or "Tanpa nama", digest, None)
+                        payload = build_qr_text(base_url, signer.strip() or "Tanpa nama", digest, None)
                         qr_png = make_qr_png(payload)
                         readable = (decode_qr(qr_png) == payload) if cv2 is not None else None
                         fallback = True
@@ -288,9 +381,13 @@ with tab2:
                         "(layar penuh, terang) atau cetak cukup besar. Untuk QR yang lebih mudah dipindai, "
                         "matikan opsi menyertakan tanda tangan.")
             st.image(r["qr"], width=420 if r["dense"] else 320)
-            st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
-                        "Siapa pun yang memindainya akan melihat informasi berikut:")
-            st.code(r["payload"].split("Signature:")[0].strip(), language=None)
+            if r["payload"].lower().startswith("http"):
+                st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). Saat dipindai, kamera ponsel akan "
+                            "menawarkan membuka tautan ke halaman verifikasi, yang menampilkan informasi berikut:")
+            else:
+                st.markdown("Tempel QR ini di CV (misalnya di pojok bawah). "
+                            "Siapa pun yang memindainya akan melihat informasi berikut:")
+            st.code(payload_preview(r["payload"]), language=None)
             st.download_button("📥 Unduh QR (.png)", r["qr"], f"{r['name']}.qr.png",
                                "image/png", use_container_width=True)
             st.caption("Catatan: QR ditempel setelah CV ditandatangani. Tanda tangan dihitung dari file "
@@ -317,13 +414,19 @@ def show_result(ok: bool):
 
 with tab3:
     step(3, "Verifikasi keaslian")
-    mode = st.radio("Tanda tangan diberikan lewat", ["File .sig", "QR code"], horizontal=True)
+    modes = ["File .sig", "QR code"] + (["Tautan dari QR"] if link_info else [])
+    mode = st.radio("Tanda tangan diberikan lewat", modes, horizontal=True,
+                    index=len(modes) - 1 if link_info else 0)
     vdoc = st.file_uploader("Dokumen yang diperiksa", key="v_doc")
 
     qr_info, sig_bytes = {}, None
     if mode == "File .sig":
         vsig = st.file_uploader("File tanda tangan (.sig)", type=["sig"], key="v_sig")
         sig_bytes = vsig.getvalue() if vsig else None
+    elif mode == "Tautan dari QR":
+        note("Data di bawah berasal dari tautan yang Anda buka (hasil memindai QR).")
+        qr_info = link_info
+        sig_bytes = show_qr_info(qr_info)
     else:
         note("Unggah foto atau tangkapan layar QR code.")
         qimg = st.file_uploader("Gambar QR code", type=["png", "jpg", "jpeg"], key="v_qr")
@@ -335,21 +438,13 @@ with tab3:
                 text = decode_qr(qimg.getvalue())
                 if not text:
                     st.error("QR tidak terbaca. Pakai file PNG hasil unduhan, atau foto yang tegak, terang, dan tidak buram.")
-        qr_info = parse_payload(text) if text else {}
+        qr_info = parse_any(text) if text else {}
         if qr_info:
-            st.markdown("**Isi QR**")
-            for label in ("Status", "Signer", "Algoritma", "Fingerprint"):
-                if label in qr_info:
-                    st.markdown(f"- **{label}:** `{qr_info[label]}`")
-            if "Signature" in qr_info:
-                try:
-                    sig_bytes = base64.b64decode(qr_info["Signature"])
-                except Exception:
-                    st.error("Bagian Signature di QR rusak.")
+            sig_bytes = show_qr_info(qr_info)
 
     vpub = st.file_uploader("Kunci publik (.pem)", type=["pem"], key="v_pub")
 
-    if mode == "QR code" and qr_info and vdoc and "Signature" not in qr_info:
+    if mode != "File .sig" and qr_info and vdoc and "Signature" not in qr_info:
         match = qr_info.get("Fingerprint") == sha3_hex(vdoc.getvalue())
         st.markdown(
             f'<div class="result {"ok" if match else "bad"}"><h3>'
